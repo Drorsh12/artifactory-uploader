@@ -1,0 +1,48 @@
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: artifactory-uploader
+spec:
+  schedule: "*/5 * * * *"
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      activeDeadlineSeconds: 240
+      backoffLimit: 1
+      template:
+        spec:
+          restartPolicy: Never
+          containers:
+            - name: uploader
+              image: image-registry.example.com/tools/artifactory-uploader:latest
+              imagePullPolicy: IfNotPresent
+              env:
+                - name: ARTIFACTORY_BASE_URL
+                  value: "https://artifactory.example.com/artifactory"
+                - name: SOURCE_REPO
+                  value: "dev-upload-local"
+                - name: TARGET_REPO
+                  value: "dev-prod-local"
+                - name: LOG_LEVEL
+                  value: "INFO"
+                - name: POLL_INTERVAL_SECONDS
+                  value: "300"
+                - name: ARTIFACTORY_TOKEN
+                  valueFrom:
+                    secretKeyRef:
+                      name: artifactory-uploader-secret
+                      key: artifactory-token
+              resources:
+                requests:
+                  cpu: "100m"
+                  memory: "256Mi"
+                limits:
+                  cpu: "500m"
+                  memory: "512Mi"
+              securityContext:
+                runAsNonRoot: true
+                allowPrivilegeEscalation: false
+                capabilities:
+                  drop: ["ALL"]
