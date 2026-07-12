@@ -1,0 +1,40 @@
+---
+description: Core coding standards for this repository
+alwaysApply: true
+---
+
+# Core Coding Standards
+
+## Keep changes focused
+
+- Make the smallest change that solves the request.
+- Do not refactor unrelated code in the same edit.
+- Preserve existing behavior unless the task explicitly requires a change.
+
+## Handle errors explicitly
+
+```python
+# BAD
+try:
+    upload()
+except Exception:
+    pass
+
+# GOOD
+try:
+    upload()
+except Exception as exc:
+    logger.exception("Upload failed", exc_info=exc)
+    raise
+```
+
+## Write clear, maintainable code
+
+- Prefer descriptive names over short abbreviations.
+- Add short comments only for non-obvious logic.
+- Avoid dead code and commented-out blocks.
+
+## Validate before finishing
+
+- Run relevant tests or checks for touched code.
+- If checks cannot run, state what was not verified and why.

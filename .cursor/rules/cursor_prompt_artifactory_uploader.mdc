@@ -1,0 +1,174 @@
+
+---
+
+## ROLE
+
+You are a senior Python/DevOps engineer. Build a production-grade service that polls a JFrog
+Artifactory repository for newly uploaded npm packages, validates each one, and promotes it to a
+second repository. The service must run as a scheduled job on OpenShift.
+
+## CONTEXT
+
+- Artifactory has two relevant repos:
+  - **`dev-upload-local`** — where developers upload raw npm packages (`.tgz`).
+  - **`dev-prod-local`** — the promotion target. Only packages that pass validation land here.
+- The service must poll `dev-upload-local` **every 5 minutes** for artifacts that haven't been
+  processed yet.
+- For each new artifact:
+  1. Download it and inspect its `package.json` (specifically the `os` and `cpu` fields).
+  2. **If the package is Linux-compatible** (no `os` field, or `os` includes `"linux"`):
+     run `npm install` against it in an isolated temp directory as a real install validation
+     step (catches broken dependency trees, missing files, bad `package.json`, etc.).
+  3. **If the package is NOT Linux-compatible** (e.g. `"os": ["win32"]`): do **not** run
+     `npm install` — it will fail with `EBADPLATFORM` on this Linux runner regardless of whether
+     the package itself is fine. Instead run `npm pack` as a lighter validation (confirms the
+     package is well-formed / packable) and skip the install step entirely.
+  4. Whichever path was taken, only if that step **completed successfully**, upload the original
+     artifact to `dev-prod-local`, preserving its path/version structure.
+  5. If validation fails, do not promote it. Log the failure with enough detail to diagnose it
+     (package name, version, reason, npm error output).
+- Track which artifacts have already been processed so the same artifact isn't re-validated /
+  re-uploaded on every 5-minute poll (idempotency matters — the poller will run repeatedly).
+- The runtime environment is a RHEL8-based container running as an OpenShift Job/CronJob. Windows
+  packages will never be installable here — that's expected and by design, not a bug to work
+  around.
+- Authentication to Artifactory should use a token (not a hardcoded API key/password), read from
+  an environment variable / OpenShift Secret.
+
+## PROJECT STRUCTURE
+
+Build exactly this structure:
+
+```
+artifactory-uploader/
+├── artifactory_script.py      # entrypoint: orchestrates the polling + promotion flow
+├── functions.py                # all reusable logic (Artifactory API calls, npm ops, checks)
+├── config.py                   # config/env var loading, constants
+├── requirements.txt
+├── Dockerfile                  # RHEL8-based image
+├── openshift/
+│   ├── cronjob.yaml             # OpenShift CronJob, schedule: every 5 minutes
+│   └── secret.example.yaml      # example Secret manifest for the Artifactory token (no real values)
+├── tests/
+│   └── test_functions.py       # unit tests, mock Artifactory + npm calls
+└── README.md
+```
+
+## `functions.py` — required functions
+
+Design clean, single-responsibility functions with type hints and docstrings. At minimum,
+implement (naming can be refined, but keep the intent):
+
+- `get_new_artifacts(repo: str, processed_ids: set[str]) -> list[dict]`
+  Query `dev-upload-local` via Artifactory AQL/REST API, return artifacts not yet processed.
+- `download_artifact(artifact_info: dict, dest_dir: str) -> str`
+  Download the `.tgz` to a temp working directory, return local path.
+- `extract_package_json(tgz_path: str) -> dict`
+  Pull `package.json` out of the tarball without a full `npm install`.
+- `is_linux_compatible(package_json: dict) -> bool`
+  Inspect the `os` field (absence = compatible with everything).
+- `run_npm_install(package_dir: str) -> tuple[bool, str]`
+  Run `npm install` in isolation, capture success/failure + output.
+- `run_npm_pack(package_dir: str) -> tuple[bool, str]`
+  Run `npm pack` as the lightweight validation path for non-Linux packages.
+- `is_validation_completed(result: tuple[bool, str]) -> bool`
+  Small helper to make the control flow in the main script readable.
+- `upload_artifact(local_path: str, target_repo: str, target_path: str) -> bool`
+  Push the artifact to `dev-prod-local`.
+- `mark_as_processed(artifact_id: str) -> None` / `load_processed_artifacts() -> set[str]`
+  Persistence for idempotency (see "Open design decisions" below).
+- `cleanup_temp_dir(path: str) -> None`
+- Logging helper(s) as needed — use the `logging` module, not `print`.
+
+## `artifactory_script.py` — required flow
+
+- Load config, set up logging.
+- Loop (or single-run, see scheduling decision below):
+  1. Load processed-artifact state.
+  2. Fetch new artifacts.
+  3. For each: download → extract `package.json` → branch on `is_linux_compatible` →
+     run install or pack → if successful, upload to `dev-prod-local` → mark processed →
+     cleanup temp files.
+  4. Log a summary (processed count, succeeded, failed, skipped).
+- Fail gracefully per-artifact — one bad package must not crash the whole run or block other
+  artifacts in the same batch.
+
+## Scheduling on OpenShift — ask me before assuming
+
+There are two valid ways to satisfy "check every 5 minutes," and they lead to different code:
+
+- **(A) OpenShift `CronJob`** running `python artifactory_script.py` as a single pass, scheduled
+  `*/5 * * * *`. Each run is stateless-ish and exits when done. Simpler, more idiomatic on
+  OpenShift, easier to reason about failures (each run has clear start/end and OpenShift handles
+  retries/concurrency policy).
+- **(B) Long-running `Job`/`Deployment`** with an internal `while True: ... sleep(300)` loop.
+  Keeps a warm process but requires more careful lifecycle handling and liveness probes.
+
+**Default to (A), the CronJob**, since it maps directly to "every 5 minutes" and is simpler to
+operate — but confirm this assumption explicitly back to me before generating the manifests, in
+case there's a reason it needs to be a persistent process.
+
+## Idempotency / state — ask me before assuming
+
+For `mark_as_processed` / `load_processed_artifacts`, propose an approach and confirm before
+building it out. Options, roughly in order of simplicity:
+
+1. **Artifactory properties**: after promotion, set a property (e.g. `promoted=true`) on the
+   artifact in `dev-upload-local` via the REST API, and filter it out in future AQL queries.
+   No external state store needed — state lives in Artifactory itself. (Recommended default.)
+2. A small state file/DB (e.g. SQLite) persisted on a mounted volume — needed only if (1) isn't
+   viable.
+
+Default to option 1 unless I say otherwise.
+
+## Non-functional requirements
+
+- **Config via environment variables** (Artifactory base URL, token, repo names, poll interval,
+  log level) — provide a `config.py` that reads and validates them at startup, and a
+  `.env.example` file.
+- **Logging**: structured, timestamped, one line per artifact outcome plus a run summary. Use
+  log levels appropriately (INFO for normal flow, WARNING for skipped/incompatible, ERROR for
+  failures).
+- **Error handling**: no bare `except:`; catch specific exceptions; a failure on one artifact
+  must not abort the batch.
+- **Security**: never log the Artifactory token; never commit real secrets — only
+  `secret.example.yaml` with placeholder values.
+- **Tests**: unit tests for `functions.py` covering — Linux-compatible package → install path,
+  win32-only package → pack path (no install attempted), failed install → not promoted, failed
+  pack → not promoted, already-processed artifact → skipped. Mock all Artifactory HTTP calls and
+  all `subprocess` calls to `npm` — tests must not hit a real registry or real npm.
+- **No hardcoded paths/URLs** — everything configurable.
+
+## Dockerfile requirements
+
+- Base image: RHEL8 (or a RHEL8-based UBI image, e.g. `registry.access.redhat.com/ubi8/ubi`).
+- Install Node.js/npm and Python in the image.
+- Run as a non-root user (OpenShift enforces arbitrary UID by default — don't hardcode a UID in
+  `USER`, and make sure file permissions work under an arbitrary assigned UID/GID).
+- Keep the image minimal — don't leave build tooling in the final layer if you use a multi-stage
+  build.
+
+## OpenShift manifests
+
+- `cronjob.yaml`: schedule `*/5 * * * *`, `concurrencyPolicy: Forbid` (don't overlap runs if one
+  is still going), reasonable `activeDeadlineSeconds`, resource requests/limits, and the
+  Artifactory token mounted from a Secret (never inline).
+- `secret.example.yaml`: shows the expected Secret shape with placeholder values, clearly
+  commented as an example not for real use.
+
+## How I want you to work
+
+1. First, restate your understanding of the flow in a short plan and confirm the two "ask before
+   assuming" decisions above (CronJob vs loop, and the idempotency approach). Wait for my
+   confirmation before generating files.
+2. Then scaffold the project structure, and build it file by file — `config.py` →
+   `functions.py` → `artifactory_script.py` → `tests/` → `Dockerfile` → OpenShift manifests →
+   `README.md`.
+3. As you write `functions.py`, add a docstring per function explaining what it does, its
+   inputs/outputs, and any assumptions.
+4. After scaffolding, run the test suite and fix anything failing before considering it done.
+5. Write the `README.md` last, covering: what the service does, the two-repo flow, required env
+   vars, how to run locally, how to run the tests, and how it's deployed on OpenShift.
+
+Do not skip the confirmation step in point 1 — I'd rather answer two quick questions up front
+than have you build the wrong scheduling model.
